@@ -67,8 +67,14 @@ async def test_persisted_cadence_dedup_retry_and_recovery(tmp_path, monkeypatch)
     assert notify.await_count == 2
     def expire():
         store = store_class(path)
-        store.state["report"]["checked_at"] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        store.state["report"]["checked_at"] = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
         store.save()
+    # 默认 30 天，29 天仍使用缓存。
+    store = store_class(path)
+    store.state["report"]["checked_at"] = (datetime.now(timezone.utc) - timedelta(days=29)).isoformat()
+    store.save()
+    await module.check_ca_catalog_if_due()
+    assert len(calls) == 1
     expire()
     await module.check_ca_catalog_if_due()
     assert len(calls) == 2
@@ -111,3 +117,45 @@ async def test_scheduler_isolates_audit_failure(monkeypatch):
     await asyncio.wait_for(scheduler._scheduler_task, 2)
     await scheduler.stop_scheduler()
     assert events == ["collect", "check"]
+
+
+def test_retired_ca_skipped_but_chain_still_supported(hierarchy):
+    certs, calls, leaf = hierarchy
+    module.chain.CA_CATALOG["E5"]["status"] = "retired"
+    module.chain.CA_CATALOG["YE3"]["status"] = "backup"
+    report = module.audit_catalog(CACatalogCheckConfig(warn_days=31), datetime.now(timezone.utc))
+    assert "E5" not in report["certificates"]
+    assert module.chain.CA_CATALOG["E5"]["url"] not in calls
+    assert not any(issue.startswith("E5:") for issue in report["issues"])
+    assert any(issue.startswith("YE3:") for issue in report["issues"])
+    assert len(calls) == len(certs) - 1
+    result = module.chain.complete_certificate_chain(module.chain._pem(leaf("E5")))
+    assert result.chain_names == module.chain.CA_PATHS["E5"]
+
+
+def test_default_monthly_cadence():
+    assert CACatalogCheckConfig().interval_hours == 720
+
+
+@pytest.mark.anyio
+async def test_catalog_change_refreshes_recent_report(tmp_path, monkeypatch, hierarchy):
+    path = str(tmp_path / "state.json")
+    store_class = module.CACatalogCheckStore
+    monkeypatch.setattr(module, "CACatalogCheckStore", lambda: store_class(path))
+    monkeypatch.setattr(module, "load_raw_config", lambda: {"ca_catalog_check": {"warn_days": 0}})
+    notify = AsyncMock()
+    monkeypatch.setattr(module, "DingDingNotifier", lambda: type("Notifier", (), {"notify": notify})())
+    store = store_class(path)
+    store.state["report"] = {"checked_at": datetime.now(timezone.utc).isoformat(), "issues": ["E5: 即将过期"]}
+    store.state["notified_signature"] = '["E5: 即将过期"]'
+    store.save()
+    await module.check_ca_catalog_if_due()
+    assert store_class(path).state["report"]["issues"] == []
+    assert "恢复正常" in notify.call_args.args[0]
+    revision = store_class(path).state["catalog_revision"]
+    module.chain.CA_CATALOG["E5"]["status"] = "retired"
+    await module.check_ca_catalog_if_due()
+    refreshed = store_class(path).state
+    assert refreshed["catalog_revision"] != revision
+    assert "E5" not in refreshed["report"]["certificates"]
+    assert notify.await_count == 1

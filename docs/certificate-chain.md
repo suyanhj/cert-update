@@ -74,8 +74,10 @@ python -m pytest -q tests/test_zerossl_chain.py
 其中 `integration` 用例才会访问 Sectigo 官方 HTTPS CA 下载地址；默认 portable 测试不会访问公网。ZeroSSL 官方文档明确说明 ECC DV SSL CA 2 经 E46，并可通过 USERTrust ECC 根建立兼容链。
 ## 官方 CA 自动核对
 
-默认在定时采集结束后，每 24 小时核对目录中已有的 Let’s Encrypt / ZeroSSL 官方证书：检查固定官方 HTTPS 地址、SHA-256 指纹、CA 身份、有效期与上下级签名。首次随第一轮定时采集检查；检查在线程池执行，不阻塞界面，失败不阻断后续采集和部署。
+默认在定时采集结束后，每 720 小时（30 天）核对目录中受监控的 Let’s Encrypt / ZeroSSL 官方证书：检查固定官方 HTTPS 地址、SHA-256 指纹、CA 身份、有效期与上下级签名。首次随第一轮定时采集检查；检查在线程池执行，不阻塞界面，失败不阻断后续采集和部署。
 
-配置 `ca_catalog_check.enabled` 可关闭检查，`interval_hours` 控制周期，`warn_days` 默认在到期前 90 天提示，`timeout_seconds` 为每次下载的网络超时（默认 20 秒）。结果和通知状态保存到 `data/ca_catalog_check.json`，Docker 应持久化 `/app/data`。同一问题只通知一次，恢复后通知一次，发送失败下一轮调度重试。
+配置 `ca_catalog_check.enabled` 可关闭检查，`interval_hours` 控制周期（默认 720；已有显式配置继续生效），`warn_days` 默认在到期前 90 天提示，`timeout_seconds` 为每次下载的网络超时（默认 20 秒）。结果和通知状态保存到 `data/ca_catalog_check.json`，Docker 应持久化 `/app/data`。同一问题只通知一次，恢复后通知一次，发送失败下一轮调度重试。
+
+Let's Encrypt 目录按官方 2026-11-11 状态标记 active、backup 和 retired；未标记的条目（含 ZeroSSL）仍参与定期检查。退役 E5–E9、R10–R14 不再定期下载、检查签名关系或报告到期，但保留原路径及固定指纹，实际补链仍执行原有完整验证，不接受过期链。目录或告警阈值变化后，在下一次调度立即重新核对，避免继续使用旧报告。
 
 网络错误表示核对失败，不代表证书失效。本功能只检查 JSON 中已有条目，不自动发现新增 CA，也不自动改写官方指纹或信任目录；官方轮换时仍需人工审核更新。检查下载不会触发业务证书的补链、备份或部署。
