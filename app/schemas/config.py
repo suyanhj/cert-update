@@ -433,7 +433,7 @@ class CACatalogCheckConfig(BaseModel):
     """官方 CA 目录定期核对配置。"""
 
     enabled: bool = True
-    interval_hours: int = Field(24, ge=1)
+    interval_hours: int = Field(720, ge=1)
     warn_days: int = Field(90, ge=0)
     timeout_seconds: float = Field(20, gt=0, le=120)
 

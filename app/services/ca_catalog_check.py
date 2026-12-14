@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import hashlib
 
 from cryptography.exceptions import InvalidSignature
 
@@ -41,6 +42,8 @@ def audit_catalog(options: CACatalogCheckConfig, now: datetime) -> dict:
     certificates, details, issues = {}, {}, []
     with chain.httpx.Client() as client:
         for name, entry in chain.CA_CATALOG.items():
+            if entry.get("status") == "retired":
+                continue
             try:
                 cert = chain._download_ca(client, name, options.timeout_seconds)
             except chain.CertificateChainError as exc:
@@ -70,8 +73,10 @@ def audit_catalog(options: CACatalogCheckConfig, now: datetime) -> dict:
         except (ValueError, TypeError, InvalidSignature) as exc:
             issues.append(f"{child} -> {parent}: 签名关系无效: {type(exc).__name__}")
     issues.sort()
-    LOGGER.info("官方 CA 核对结束: total=%s verified=%s issues=%s",
-                len(chain.CA_CATALOG), len(details), len(issues))
+    LOGGER.info("官方 CA 核对结束: total=%s retired=%s verified=%s issues=%s",
+                len(chain.CA_CATALOG),
+                sum(entry.get("status") == "retired" for entry in chain.CA_CATALOG.values()),
+                len(details), len(issues))
     for issue in issues:
         LOGGER.warning("官方 CA 核对: %s", issue)
     return {"checked_at": now.isoformat(), "certificates": details, "issues": issues}
@@ -87,16 +92,23 @@ async def check_ca_catalog_if_due():
         now = datetime.now(timezone.utc)
         report = store.state.get("report")
         last = datetime.fromisoformat(report["checked_at"]) if report else None
-        if last is None or now - last >= timedelta(hours=options.interval_hours):
+        # 目录或告警阈值变化时立即刷新，旧版本缓存不能延迟新策略生效。
+        revision = hashlib.sha256(json.dumps({
+            "catalog": chain.CA_CATALOG, "paths": chain.CA_PATHS,
+            "warn_days": options.warn_days,
+        }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        if (last is None or store.state.get("catalog_revision") != revision
+                or now - last >= timedelta(hours=options.interval_hours)):
             report = await asyncio.to_thread(audit_catalog, options, now)
             store.state["report"] = report
+            store.state["catalog_revision"] = revision
             store.save()
         signature = json.dumps(report["issues"], ensure_ascii=False)
         previous = store.state.get("notified_signature", "[]")
         if signature == previous:
             return
         title = "官方 CA 目录核对异常" if report["issues"] else "官方 CA 目录核对恢复正常"
-        body = "\n".join(report["issues"]) or "已有 CA 的官方指纹、有效期和链签名检查通过。"
+        body = "\n".join(report["issues"]) or "受监控 CA 的官方指纹、有效期和链签名检查通过。"
         await DingDingNotifier().notify(title, body)
         store.state["notified_signature"] = signature
         store.save()
