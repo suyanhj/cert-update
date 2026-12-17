@@ -55,5 +55,5 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "pytest>=8,<9" "httpx>=0.26" "cryptography>=50.0.2"
-      - name: Verify live ZeroSSL CA chain
-        run: python -m pytest -q -m integration tests/test_zerossl_chain.py
+      - name: Verify live CA chain and discovery sources
+        run: python -m pytest -q -m integration tests/test_zerossl_chain.py tests/test_ca_discovery_live.py

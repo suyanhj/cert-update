@@ -11,6 +11,14 @@ from app.schemas.config import CACatalogCheckConfig
 from test_certificate_chain import hierarchy
 
 
+
+@pytest.fixture(autouse=True)
+def isolate_discovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(module.chain, "CA_CACHE_DIR", tmp_path / "ca-cache")
+    monkeypatch.setattr(module.ca_discovery, "fetch_le_directory", lambda *args: {})
+    monkeypatch.setattr(module.ca_discovery, "audit_discovery", lambda *args: {})
+
+
 @pytest.fixture
 def anyio_backend():
     return "asyncio"

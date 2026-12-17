@@ -285,6 +285,7 @@ log_level: info                 # 全局日志级别：debug / info / warning / 
 ca_catalog_check:
   enabled: true
   interval_hours: 720  # 每次进程启动检查，运行期间每 30 天一次
+  discovery_enabled: true  # 发现新 CA 并验证缓存，不自动信任新根
   warn_days: 90
   timeout_seconds: 20
 

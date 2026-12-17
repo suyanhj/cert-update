@@ -9,6 +9,7 @@ from cryptography.exceptions import InvalidSignature
 
 from app.config import load_raw_config
 from app.schemas.config import CACatalogCheckConfig
+from app.services import ca_discovery
 from app.utils import certificate_chain as chain
 from app.utils.logger import get_logger
 from app.utils.notifier import DingDingNotifier
@@ -39,10 +40,26 @@ class CACatalogCheckStore(StoreBase):
 
 def audit_catalog(options: CACatalogCheckConfig, now: datetime) -> dict:
     """核对已有条目；下载复用固定官方地址、大小限制、CA 身份及指纹校验。"""
-    certificates, details, issues = {}, {}, []
+    certificates, details, issues, statuses = {}, {}, [], {}
+    directory = {}
+    # 检查本项目管理的缓存，不扫描业务证书或系统 CA 目录。
+    for kind in ("pinned", "discovered"):
+        for path in sorted((chain.CA_CACHE_DIR / kind).glob("*.pem")):
+            try:
+                chain._read_cached_ca(path)
+            except (OSError, chain.CertificateChainError) as exc:
+                issues.append(f"本地 CA 缓存损坏: {path.name}: {exc}")
     with chain.httpx.Client() as client:
+        if options.discovery_enabled:
+            try:
+                directory = ca_discovery.fetch_le_directory(client, options.timeout_seconds)
+            except (ValueError, OSError, chain.httpx.HTTPError) as exc:
+                issues.append(f"Let's Encrypt 官方目录发现失败: {exc}")
         for name, entry in chain.CA_CATALOG.items():
-            if entry.get("status") == "retired":
+            official_status = directory.get(entry["url"])
+            status = official_status if official_status in {"active", "backup", "retired", "expired"} else entry.get("status", "published")
+            statuses[name] = status
+            if status in {"retired", "expired"}:
                 continue
             try:
                 cert = chain._download_ca(client, name, options.timeout_seconds)
@@ -51,10 +68,16 @@ def audit_catalog(options: CACatalogCheckConfig, now: datetime) -> dict:
                 continue
             certificates[name] = cert
             details[name] = {
-                "url": entry["url"], "sha256": chain._fingerprint(cert),
+                "url": entry["url"], "sha256": chain._fingerprint(cert), "status": status,
                 "not_before": cert.not_valid_before_utc.isoformat(),
                 "not_after": cert.not_valid_after_utc.isoformat(),
             }
+            # 固定指纹验证通过的文件可以修复损坏缓存；远端失败时保留本地。
+            if cert.not_valid_before_utc <= now < cert.not_valid_after_utc:
+                try:
+                    chain._write_cached_ca(cert)
+                except (ValueError, OSError) as exc:
+                    issues.append(f"{name}: CA 缓存写入失败: {exc}")
             if now < cert.not_valid_before_utc:
                 issues.append(f"{name}: 尚未生效: {cert.not_valid_before_utc.isoformat()}")
             elif now >= cert.not_valid_after_utc:
@@ -72,14 +95,28 @@ def audit_catalog(options: CACatalogCheckConfig, now: datetime) -> dict:
             certificates[child].verify_directly_issued_by(certificates[parent])
         except (ValueError, TypeError, InvalidSignature) as exc:
             issues.append(f"{child} -> {parent}: 签名关系无效: {type(exc).__name__}")
-    issues.sort()
+    discovered = {}
+    if options.discovery_enabled:
+        with chain.httpx.Client() as client:
+            discovered = ca_discovery.audit_discovery(client, directory, certificates, now,
+                                                      options.timeout_seconds, issues)
+    # 检查已发现的缓存证书签名；过期历史证书不作为在用证书发告警。
+    for cert in chain._cached_intermediates():
+        if not ca_discovery._valid_ca(cert, now):
+            continue
+        organization = ca_discovery._organization(cert)
+        if (organization not in chain.SUPPORTED_ISSUER_ORGANIZATIONS
+                or not ca_discovery._trusted_suffix(cert, organization, certificates, now)):
+            issues.append(f"本地新中间 CA 未连到已核对的上级链: {chain._fingerprint(cert)}")
+    issues = sorted(set(issues))
     LOGGER.info("官方 CA 核对结束: total=%s retired=%s verified=%s issues=%s",
                 len(chain.CA_CATALOG),
-                sum(entry.get("status") == "retired" for entry in chain.CA_CATALOG.values()),
+                sum(status in {"retired", "expired"} for status in statuses.values()),
                 len(details), len(issues))
     for issue in issues:
         LOGGER.warning("官方 CA 核对: %s", issue)
-    return {"checked_at": now.isoformat(), "certificates": details, "issues": issues}
+    return {"checked_at": now.isoformat(), "certificates": details, "statuses": statuses,
+            "discovered": discovered, "issues": issues}
 
 
 async def check_ca_catalog_if_due(*, force: bool = False):
@@ -95,7 +132,7 @@ async def check_ca_catalog_if_due(*, force: bool = False):
         # 目录或告警阈值变化时立即刷新，旧版本缓存不能延迟新策略生效。
         revision = hashlib.sha256(json.dumps({
             "catalog": chain.CA_CATALOG, "paths": chain.CA_PATHS,
-            "warn_days": options.warn_days,
+            "warn_days": options.warn_days, "discovery_enabled": options.discovery_enabled,
         }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         if (force or last is None or store.state.get("catalog_revision") != revision
                 or now - last >= timedelta(hours=options.interval_hours)):

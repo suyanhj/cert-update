@@ -78,13 +78,20 @@ python -m pytest tests/test_certificate_chain.py -q
 python -m pytest -q tests/test_zerossl_chain.py
 ```
 
-其中 `integration` 用例才会访问 Sectigo 官方 CA 下载地址；默认 portable 测试不会访问公网。真实 CA 3 集成测试检查下载指纹及 E46、USERTrust ECC 上级签名；动态兼容测试采用本地签发的模拟证书，不请求外网。
+其中 `integration` 用例才会访问 Sectigo 官方 HTTPS CA 下载地址；默认 portable 测试不会访问公网。ZeroSSL 官方文档明确说明 ECC DV SSL CA 2 经 E46，并可通过 USERTrust ECC 根建立兼容链。
 ## 官方 CA 自动核对
 
-每次进程启动立即在后台强制核对目录中受监控的 Let's Encrypt / ZeroSSL 官方证书（即使上次检查不足 30 天）；运行期间默认每 720 小时（30 天）在定时采集后核对。检查固定官方地址、SHA-256 指纹、CA 身份、有效期及上下级签名。启动核对与首次采集并行，在线程池执行，不阻塞界面和首次采集，失败不阻断后续部署。配置热更新而非进程重启时不额外强制下载。
+每次进程启动立即在后台强制核对目录中受监控的 Let's Encrypt / ZeroSSL 官方证书（即使上次检查不足 30 天）；运行期间默认每 720 小时（30 天）在定时采集后核对。检查固定官方地址、SHA-256 指纹、CA 身份、有效期、上下级签名、本项目 CA 缓存指纹与主动发现。启动核对与首次采集并行，在线程池执行，不阻塞界面和首次采集，失败不阻断后续部署。配置热更新而非进程重启时不额外强制下载。
 
-配置 `ca_catalog_check.enabled` 可关闭检查，`interval_hours` 控制周期（默认 720；已有显式配置继续生效），`warn_days` 默认在到期前 90 天提示，`timeout_seconds` 为每次下载的网络超时（默认 20 秒）。结果和通知状态保存到 `data/ca_catalog_check.json`，Docker 应持久化 `/app/data`。同一问题只通知一次，恢复后通知一次，发送失败下一轮调度重试。
+配置 `ca_catalog_check.enabled` 可关闭检查，`discovery_enabled`（默认 true）可单独关闭主动发现，`interval_hours` 控制周期（默认 720；已有显式配置继续生效），`warn_days` 默认在到期前 90 天提示，`timeout_seconds` 为每次下载的网络超时（默认 20 秒）。结果和通知状态保存到 `data/ca_catalog_check.json`，Docker 应持久化 `/app/data`。同一问题只通知一次，恢复后通知一次，发送失败下一轮调度重试。
 
-Let's Encrypt 目录按官方 2026-11-11 状态标记 active、backup 和 retired；未标记的条目（含 ZeroSSL）仍参与定期检查。退役 E5–E9、R10–R14 不再定期下载、检查签名关系或报告到期，但保留原路径及固定指纹，实际补链仍执行原有完整验证，不接受过期链。目录或告警阈值变化后，在下一次调度立即重新核对，避免继续使用旧报告。
+Let's Encrypt 目录内置状态作为离线回退。主动发现时读取官方页面的 active、backup、retired、expired 标记，仅以对应的官方证书链接更新本轮核对状态，不修改内置 JSON。退役或过期条目不再定期下载、检查签名或报告到期，但保留原固定指纹和历史链，实际部署仍执行有效期校验。目录、发现开关或告警阈值变化后，下一轮立即核对。
 
-网络错误表示核对失败，不代表证书失效。目录核对只检查 JSON 中已有条目，不自动发现新增 CA，也不自动改写官方指纹或信任目录；新签发中间 CA 在实际补链时按上述限制动态验证，若需纳入定期监控仍须人工审核更新目录。检查下载不会触发业务证书的补链、备份或部署。
+### 主动发现和本地 CA 缓存
+
+- Let's Encrypt：读取 [官方 CA 目录](https://letsencrypt.org/certificates/) 的在用、备用、退役、过期及根证书区域；发现新证书链接后只访问官方 PEM 地址。
+- ZeroSSL：读取 [CCADB 公共 PEM 年报](https://www.ccadb.org/resources) 当前及上一签发年份的记录，筛选 ZeroSSL 及相关 Sectigo/USERTrust 上级，校验实际证书 SHA-256。报告未提供 ZeroSSL 是否正在签发的生命周期状态，因此只标为 published，不凭缺失或到期猜测退役。更早年份后续首次公开的证书仍由部署时 AIA 回退发现。
+- 新中间 CA 必须具备签发权限、处于有效期内，并且由同族已固定指纹的上级链签发，才写入 `data/ca_cache/discovered/<sha256>.pem`。新根、新上级和已知 CA 同名换证只告警，不自动接受。
+- 已固定的官方证书核对及成功下载后缓存到 `data/ca_cache/pinned/<sha256>.pem`。启动时核查本项目缓存指纹，损坏项不参与补链，成功从官方源查到的文件原子修复。不扫描系统或用户业务 CA 目录，不改原始目录/证书文件；Docker 持久化 data 即可。
+- 部署时优先使用证书自带中间 CA、其次读取已校验缓存，再按允许的 AIA 地址下载；整个叶证书及固定上级链仍须完成 WebPKI 验证。缓存不增加信任根，也不将动态发现结果写进静态目录。
+- 网络错误表示核对失败，不代表证书失效。保留已有缓存，不将缺少记录解释为退役。发现数据仅供主动补链，不能代替完整吊销查询；根信任变化仍需人工审核。检查下载不会触发业务证书的补链、备份或部署。

@@ -7,6 +7,10 @@ from ipaddress import ip_address
 import logging
 from pathlib import Path
 import re
+import os
+import tempfile
+
+from app.utils.project_root import resolve_project_path
 
 import httpx
 from cryptography import x509
@@ -76,6 +80,8 @@ SUPPORTED_ISSUER_ORGANIZATIONS = frozenset(CA_ORGANIZATIONS.values())
 PEM_BLOCK = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
 MAX_CA_BYTES = 64 * 1024
 MAX_AIA_URLS = 3
+CA_CACHE_DIR = resolve_project_path('data/ca_cache')
+MAX_CACHED_INTERMEDIATES = 256
 # 只允许 CA 自己的公开颁发者证书端点，不请求任意证书内的 URL。
 # AIA 通常为 HTTP（避免 TLS 递归依赖）；内容始终作为不可信证书验证。
 SECTIGO_AIA = re.compile(r"https?://crt\.sectigo\.com/[A-Za-z0-9_-]+\.crt")
@@ -165,6 +171,67 @@ def _download_ca(client: httpx.Client, name: str, timeout: float) -> x509.Certif
     return cert
 
 
+def _cache_path(fingerprint: str, *, discovered: bool = False) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise CertificateChainError("CA 缓存指纹格式错误")
+    return CA_CACHE_DIR / ("discovered" if discovered else "pinned") / (fingerprint + ".pem")
+
+
+def _read_cached_ca(path: Path) -> x509.Certificate:
+    """缓存只按文件名指纹读取，损坏的证书不得参与补链。"""
+    if path.is_symlink():
+        raise CertificateChainError("CA 缓存不能是符号链接")
+    with path.open("rb") as source:
+        body = source.read(MAX_CA_BYTES + 1)
+    if len(body) > MAX_CA_BYTES:
+        raise CertificateChainError("CA 缓存过大")
+    certificates = _parse_pem(body)
+    if (len(certificates) != 1 or not _is_ca(certificates[0])
+            or _fingerprint(certificates[0]) != path.stem):
+        raise CertificateChainError("CA 缓存指纹或身份不匹配")
+    return certificates[0]
+
+
+def _write_cached_ca(cert: x509.Certificate, *, discovered: bool = False) -> None:
+    path = _cache_path(_fingerprint(cert), discovered=discovered)
+    try:
+        if _read_cached_ca(path) == cert:
+            return
+    except (OSError, CertificateChainError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            output.write(_pem(cert).encode("ascii"))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _get_pinned_ca(client: httpx.Client, name: str, timeout: float) -> x509.Certificate:
+    try:
+        return _read_cached_ca(_cache_path(CA_CATALOG[name]["sha256"]))
+    except FileNotFoundError:
+        pass
+    except (OSError, CertificateChainError) as exc:
+        LOGGER.warning("忽略损坏的固定 CA 缓存: ca=%s error=%s", name, exc)
+    return _download_ca(client, name, timeout)
+
+
+def _cached_intermediates():
+    paths = sorted((CA_CACHE_DIR / "discovered").glob("*.pem"))
+    for path in paths[:MAX_CACHED_INTERMEDIATES]:
+        try:
+            yield _read_cached_ca(path)
+        except (OSError, CertificateChainError) as exc:
+            LOGGER.warning("忽略损坏的动态 CA 缓存: path=%s error=%s", path, exc)
+
+
 def _common_name(name: x509.Name) -> str:
     attributes = name.get_attributes_for_oid(NameOID.COMMON_NAME)
     return attributes[0].value if len(attributes) == 1 else ""
@@ -212,11 +279,12 @@ def _complete_new_intermediate(
     def pinned(name: str) -> x509.Certificate:
         fingerprint = CA_CATALOG[name]["sha256"]
         if fingerprint not in cache:
-            cache[fingerprint] = _download_ca(client, name, timeout)
+            cache[fingerprint] = _get_pinned_ca(client, name, timeout)
         return cache[fingerprint]
 
     def candidates():
         yield from (cert for cert in unique.values() if _is_ca(cert) and cert.subject == leaf.issuer)
+        yield from (cert for cert in _cached_intermediates() if cert.subject == leaf.issuer)
         for url in _allowed_aia_urls(leaf, organization):
             try:
                 yield _fetch_ca(client, url, issuer, timeout)
@@ -314,7 +382,7 @@ def complete_certificate_chain(
             chain = []
             for name in path:
                 cert = unique.get(CA_CATALOG[name]["sha256"])
-                chain.append(cert if cert is not None else _download_ca(client, name, timeout))
+                chain.append(cert if cert is not None else _get_pinned_ca(client, name, timeout))
             # 已知路径严格按固定指纹选链，不降级为动态信任。
             output = _verify(leaf, chain[:-1], chain[-1], hostname)
         else:
