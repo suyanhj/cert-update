@@ -10,8 +10,9 @@ import re
 
 import httpx
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import AuthorityInformationAccessOID, NameOID
 from cryptography.x509.verification import PolicyBuilder, Store, VerificationError
 
 
@@ -20,9 +21,9 @@ CA_CATALOG = json.loads(Path(__file__).with_name("letsencrypt_ca.json").read_tex
 CA_CATALOG.update(json.loads(Path(__file__).with_name("zerossl_ca.json").read_text(encoding="utf-8")))
 ROOT = "ISRG Root X1"
 
-# ZeroSSL 目前同时存在两代公开 DV 层级：
+# ZeroSSL 目前同时存在多代公开 DV 层级：
 #   旧：Domain Secure Site CA -> USERTrust 同类自签根
-#   新：DV SSL CA 2 -> Sectigo Public Server Authentication Root R46/E46
+#   新：DV SSL CA 2/3 -> Sectigo Public Server Authentication Root R46/E46
 #       -> USERTrust 同类自签根。
 # 显式建模路径，避免后续只按名称猜测 RSA/ECC 的信任根。
 ZERO_SSL_PATHS = {
@@ -44,12 +45,18 @@ ZERO_SSL_PATHS = {
         "Sectigo Public Server Authentication Root E46",
         "USERTrust ECC Certification Authority",
     ),
+    "ZeroSSL ECC DV SSL CA 3": (
+        "ZeroSSL ECC DV SSL CA 3",
+        "Sectigo Public Server Authentication Root E46",
+        "USERTrust ECC Certification Authority",
+    ),
 }
 ZERO_SSL_ISSUER_ORGANIZATIONS = {
     "ZeroSSL RSA Domain Secure Site CA": "ZeroSSL",
     "ZeroSSL ECC Domain Secure Site CA": "ZeroSSL",
     "ZeroSSL RSA DV SSL CA 2": "ZeroSSL GmbH",
     "ZeroSSL ECC DV SSL CA 2": "ZeroSSL GmbH",
+    "ZeroSSL ECC DV SSL CA 3": "ZeroSSL GmbH",
 }
 
 CA_PATHS = {
@@ -68,6 +75,11 @@ CA_ORGANIZATIONS.update(ZERO_SSL_ISSUER_ORGANIZATIONS)
 SUPPORTED_ISSUER_ORGANIZATIONS = frozenset(CA_ORGANIZATIONS.values())
 PEM_BLOCK = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
 MAX_CA_BYTES = 64 * 1024
+MAX_AIA_URLS = 3
+# 只允许 CA 自己的公开颁发者证书端点，不请求任意证书内的 URL。
+# AIA 通常为 HTTP（避免 TLS 递归依赖）；内容始终作为不可信证书验证。
+SECTIGO_AIA = re.compile(r"https?://crt\.sectigo\.com/[A-Za-z0-9_-]+\.crt")
+LE_AIA = re.compile(r"https?://[a-z0-9-]+\.i\.lencr\.org/")
 
 
 class CertificateChainError(ValueError):
@@ -113,12 +125,9 @@ def _parse_pem(data: str | bytes) -> list[x509.Certificate]:
         raise CertificateChainError("无法解析 PEM 证书链") from exc
 
 
-def _download_ca(client: httpx.Client, name: str, timeout: float) -> x509.Certificate:
-    entry = CA_CATALOG[name]
-    url = entry["url"]
-    if not url.startswith(("https://letsencrypt.org/certs/",
-                           "https://secure.sectigo.com/products/download/cacert/")):
-        raise CertificateChainError(f"CA 目录包含非官方地址: {name}")
+def _fetch_ca(client: httpx.Client, url: str, name: str, timeout: float,
+              certificate_format: str = "auto") -> x509.Certificate:
+    """下载单个公开 CA；调用方负责限制地址和验证信任。"""
     LOGGER.info("下载官方 CA: ca=%s url=%s", name, url)
     try:
         with client.stream("GET", url, timeout=timeout, follow_redirects=False) as response:
@@ -131,16 +140,113 @@ def _download_ca(client: httpx.Client, name: str, timeout: float) -> x509.Certif
     except httpx.HTTPError as exc:
         raise CertificateChainError(f"下载官方 CA 失败: {name}: {exc}") from exc
     try:
+        is_der = certificate_format == "der" or (
+            certificate_format == "auto" and not bytes(body).lstrip().startswith(b"-----BEGIN CERTIFICATE-----")
+        )
         certificates = ([x509.load_der_x509_certificate(bytes(body))]
-                        if entry.get("format", "pem") == "der" else _parse_pem(bytes(body)))
+                        if is_der else _parse_pem(bytes(body)))
     except ValueError as exc:
         raise CertificateChainError(f"无法解析官方 CA 证书: {name}") from exc
     if len(certificates) != 1 or not _is_ca(certificates[0]):
         raise CertificateChainError(f"下载内容不是单个 CA 证书: {name}")
-    cert = certificates[0]
+    return certificates[0]
+
+
+def _download_ca(client: httpx.Client, name: str, timeout: float) -> x509.Certificate:
+    entry = CA_CATALOG[name]
+    url = entry["url"]
+    if not (url.startswith(("https://letsencrypt.org/certs/",
+                            "https://secure.sectigo.com/products/download/cacert/"))
+            or SECTIGO_AIA.fullmatch(url)):
+        raise CertificateChainError(f"CA 目录包含非官方地址: {name}")
+    cert = _fetch_ca(client, url, name, timeout, entry.get("format", "pem"))
     if _fingerprint(cert) != entry["sha256"]:
         raise CertificateChainError(f"官方 CA 指纹不匹配: {name}，请核对官方 CA 是否已轮换")
     return cert
+
+
+def _common_name(name: x509.Name) -> str:
+    attributes = name.get_attributes_for_oid(NameOID.COMMON_NAME)
+    return attributes[0].value if len(attributes) == 1 else ""
+
+
+def _issued_by(child: x509.Certificate, parent: x509.Certificate) -> bool:
+    try:
+        child.verify_directly_issued_by(parent)
+        return True
+    except (ValueError, TypeError, InvalidSignature):
+        return False
+
+
+def _allowed_aia_urls(leaf: x509.Certificate, organization: str) -> list[str]:
+    """严格限定 CA Issuers 地址、主机、路径；拒绝重定向及其他 URL。"""
+    try:
+        aia = leaf.extensions.get_extension_for_class(x509.AuthorityInformationAccess).value
+    except x509.ExtensionNotFound:
+        return []
+    pattern = LE_AIA if organization == "Let's Encrypt" else SECTIGO_AIA
+    urls = []
+    for entry in aia:
+        if (entry.access_method == AuthorityInformationAccessOID.CA_ISSUERS
+                and isinstance(entry.access_location, x509.UniformResourceIdentifier)):
+            url = entry.access_location.value
+            if pattern.fullmatch(url) and url not in urls:
+                urls.append(url)
+                if len(urls) >= MAX_AIA_URLS:
+                    break
+    return urls
+
+
+def _complete_new_intermediate(
+    client: httpx.Client, leaf: x509.Certificate, unique: dict[str, x509.Certificate],
+    issuer: str, organization: str, hostname: str | None, timeout: float,
+) -> tuple[tuple[str, ...], list[x509.Certificate], str]:
+    """只动态接受一个新签发中间 CA，上级路径和根仍须使用目录固定指纹。"""
+    # 仅选择同一 CA 家族已知的上级路径（包括交叉签名和自签根）。
+    suffixes = {
+        path[1:] for name, path in CA_PATHS.items()
+        if (CA_ORGANIZATIONS[name] == "Let's Encrypt") == (organization == "Let's Encrypt")
+    }
+    cache = dict(unique)
+
+    def pinned(name: str) -> x509.Certificate:
+        fingerprint = CA_CATALOG[name]["sha256"]
+        if fingerprint not in cache:
+            cache[fingerprint] = _download_ca(client, name, timeout)
+        return cache[fingerprint]
+
+    def candidates():
+        yield from (cert for cert in unique.values() if _is_ca(cert) and cert.subject == leaf.issuer)
+        for url in _allowed_aia_urls(leaf, organization):
+            try:
+                yield _fetch_ca(client, url, issuer, timeout)
+            except CertificateChainError as exc:
+                LOGGER.warning("新中间 CA 下载失败: issuer=%s error=%s", issuer, exc)
+
+    last_error = None
+    for candidate in candidates():
+        if candidate.subject != leaf.issuer or not _issued_by(leaf, candidate):
+            continue
+        parent_name = _common_name(candidate.issuer)
+        for suffix in sorted(suffixes):
+            if suffix[0] != parent_name:
+                continue
+            try:
+                parent = pinned(suffix[0])
+                if not _issued_by(candidate, parent):
+                    continue
+                completed = [candidate, parent, *(pinned(name) for name in suffix[1:])]
+                output = _verify(leaf, completed[:-1], completed[-1], hostname)
+            except CertificateChainError as exc:
+                last_error = exc
+                continue
+            LOGGER.info("已验证新中间 CA: issuer=%s sha256=%s parent=%s",
+                        issuer, _fingerprint(candidate), parent_name)
+            return (issuer, *suffix), completed, output
+    raise CertificateChainError(
+        f"新中间 CA 无法连接到已信任的官方链: {leaf.issuer.rfc4514_string()}"
+        + (f"；{last_error}" if last_error else "")
+    )
 
 
 def _verify(
@@ -184,7 +290,7 @@ def complete_certificate_chain(
 ) -> ChainCompletionResult:
     """补到对应自签根并验证；返回的 fullchain 包含根证书，不修改输入文件。
 
-    使用 cryptography 的服务端验证器，只支持 CA_PATHS 列出的正式环境签发链。
+    使用 cryptography 的服务端验证器；已知 CA 固定指纹，新中间 CA 必须连接到已知上级链。
     timeout 限制 HTTP 网络操作时间。
     """
     if timeout <= 0:
@@ -196,22 +302,28 @@ def complete_certificate_chain(
     if len(leaves) != 1:
         raise CertificateChainError(f"输入必须包含唯一叶证书，当前数量: {len(leaves)}")
     leaf = leaves[0]
-    names = leaf.issuer.get_attributes_for_oid(NameOID.COMMON_NAME)
+    issuer = _common_name(leaf.issuer)
     organizations = leaf.issuer.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
-    issuer = names[0].value if len(names) == 1 else ""
-    if issuer not in CA_PATHS or [attr.value for attr in organizations] != [CA_ORGANIZATIONS[issuer]]:
+    organization = organizations[0].value if len(organizations) == 1 else ""
+    if (not issuer or organization not in SUPPORTED_ISSUER_ORGANIZATIONS
+            or (issuer in CA_PATHS and organization != CA_ORGANIZATIONS[issuer])):
         raise CertificateChainError(f"不支持的签发 CA: {leaf.issuer.rfc4514_string()}")
-    path = CA_PATHS[issuer]
-    missing = tuple(name for name in path if CA_CATALOG[name]["sha256"] not in unique)
+    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+        if issuer in CA_PATHS:
+            path = CA_PATHS[issuer]
+            chain = []
+            for name in path:
+                cert = unique.get(CA_CATALOG[name]["sha256"])
+                chain.append(cert if cert is not None else _download_ca(client, name, timeout))
+            # 已知路径严格按固定指纹选链，不降级为动态信任。
+            output = _verify(leaf, chain[:-1], chain[-1], hostname)
+        else:
+            path, chain, output = _complete_new_intermediate(
+                client, leaf, unique, issuer, organization, hostname, timeout,
+            )
+    missing = tuple(name for name, cert in zip(path, chain) if _fingerprint(cert) not in unique)
     LOGGER.info("识别证书链: issuer=%s path=%s missing_ca=%s duplicates=%d",
                 issuer, " -> ".join(path), missing, duplicates)
-    chain = []
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-        for name in path:
-            cert = unique.get(CA_CATALOG[name]["sha256"])
-            chain.append(cert if cert is not None else _download_ca(client, name, timeout))
-    # 按固定官方指纹选链，避免信任输入携带的任意自签根或同名 CA。
-    output = _verify(leaf, chain[:-1], chain[-1], hostname)
     selected = {_fingerprint(leaf), *(_fingerprint(cert) for cert in chain)}
     unused = len(set(unique) - selected)
     ca_pem = "".join(_pem(cert) for cert in chain)

@@ -19,7 +19,7 @@ _check_lock = asyncio.Lock()
 
 
 class CACatalogCheckStore(StoreBase):
-    """检查时间与已发送通知一起持久化，避免重启后重复下载和通知。"""
+    """检查时间与已发送通知一起持久化，避免周期内重复下载和重复通知。"""
 
     def __init__(self, path="data/ca_catalog_check.json"):
         self.state = {}
@@ -82,8 +82,8 @@ def audit_catalog(options: CACatalogCheckConfig, now: datetime) -> dict:
     return {"checked_at": now.isoformat(), "certificates": details, "issues": issues}
 
 
-async def check_ca_catalog_if_due():
-    """由现有调度调用；网络检查在线程池执行，通知失败下一轮重试。"""
+async def check_ca_catalog_if_due(*, force: bool = False):
+    """启动时强制核对，其余按周期；网络检查在线程池执行，通知失败下一轮重试。"""
     async with _check_lock:
         options = CACatalogCheckConfig.model_validate(load_raw_config().get("ca_catalog_check", {}))
         if not options.enabled:
@@ -97,7 +97,7 @@ async def check_ca_catalog_if_due():
             "catalog": chain.CA_CATALOG, "paths": chain.CA_PATHS,
             "warn_days": options.warn_days,
         }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        if (last is None or store.state.get("catalog_revision") != revision
+        if (force or last is None or store.state.get("catalog_revision") != revision
                 or now - last >= timedelta(hours=options.interval_hours)):
             report = await asyncio.to_thread(audit_catalog, options, now)
             store.state["report"] = report

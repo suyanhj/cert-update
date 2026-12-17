@@ -31,16 +31,23 @@ API 抛出 `CertificateChainError` 表示输入、下载或验证失败。可传
 | ZeroSSL ECC Domain Secure Site CA | ZeroSSL ECC Domain Secure Site CA → USERTrust ECC Certification Authority |
 | ZeroSSL RSA DV SSL CA 2 | ZeroSSL RSA DV SSL CA 2 → Sectigo Public Server Authentication Root R46 → USERTrust RSA Certification Authority |
 | ZeroSSL ECC DV SSL CA 2 | ZeroSSL ECC DV SSL CA 2 → Sectigo Public Server Authentication Root E46 → USERTrust ECC Certification Authority |
+| ZeroSSL ECC DV SSL CA 3 | ZeroSSL ECC DV SSL CA 3 → Sectigo Public Server Authentication Root E46 → USERTrust ECC Certification Authority |
 
-Let's Encrypt 路径依据 [Let's Encrypt 官方 CA 目录](https://letsencrypt.org/certificates/)；ZeroSSL 路径依据 [ZeroSSL 官方链说明](https://help.zerossl.com/hc/en-us/articles/360060198034-Legacy-Client-Compatibility-Cross-Signed-Root-Certificates) 及 Sectigo 官方公开根层级说明。目录和 SHA-256 指纹核对日期为 2026-10-16。ZeroSSL 新证书当前使用 RSA/ECC `DV SSL CA 2`，分别经 R46/E46 再到 USERTrust 同类自签根；旧证书仍可能使用 `Domain Secure Site CA`。只有缺失的规范路径证书才会下载；仅访问目录内固定官方 HTTPS 地址，不跟随重定向。官方更换证书后需审核并更新对应 CA JSON 的 URL 和 SHA-256 指纹。
+Let's Encrypt 路径依据 [Let's Encrypt 官方 CA 目录](https://letsencrypt.org/certificates/)；ZeroSSL 路径依据 [ZeroSSL 官方链说明](https://help.zerossl.com/hc/en-us/articles/360060198034-Legacy-Client-Compatibility-Cross-Signed-Root-Certificates) 及 Sectigo 官方公开根层级说明。ZeroSSL RSA/ECC `DV SSL CA 2` 分别经 R46/E46 再到 USERTrust 同类自签根；旧证书仍可能使用 `Domain Secure Site CA`。2026-12-08 生效的 ECC DV SSL CA 3 也经 E46，固定指纹来自 [公开 CT/CCADB 记录](https://radar.cloudflare.com/certificate-transparency/ca/3052F396441CFB0F3892B33021760BC9C821BA1F90D36309179369CDC1D04C75)。CA 3 使用叶证书 AIA 中的 Sectigo 官方公开证书地址（HTTP，下载内容必须匹配固定 SHA-256）。已知路径仅下载缺失目录证书，不跟随重定向。已知 CA 同名换证或根轮换仍需要人工审核目录。
 
 `fullchain_pem` 包含叶证书及所需中间/交叉签名证书，末尾包含对应的官方自签根；`ca_pem` 包含中间链和该自签根，`root_pem` 是本次路径实际使用的验证信任锚。Let's Encrypt 路径末尾是 X1，ZeroSSL 路径末尾是对应的 USERTrust RSA/ECC 自签根。`chain_names` 和 `missing_ca` 包括验证根，因此缺失 X1 也会记录并下载，并放到输出链末尾。`duplicates_removed` 统计同指纹重复项，`unused_certificates` 统计未采用的其他 CA。不同签名版本不会按名称错误合并。
 
-验证使用 [cryptography.x509.verification](https://cryptography.io/en/50.0.0/x509/verification/) 的 `PolicyBuilder`、`Store` 和服务端验证器，检查签名、有效期、服务端用途及 WebPKI 扩展约束。仅信任已固定指纹的官方 X1。全程在内存中验证，不启动子进程、不创建验证临时文件。
+验证使用 [cryptography.x509.verification](https://cryptography.io/en/50.0.0/x509/verification/) 的 `PolicyBuilder`、`Store` 和服务端验证器，检查签名、有效期、服务端用途及 WebPKI 扩展约束。仅信任所选路径已固定指纹的官方自签根（X1 或 USERTrust）。全程在内存中验证，不启动子进程、不创建验证临时文件。
 
 指定 `--hostname` 时支持具体 DNS 名称或 IP 地址，拒绝空值和通配符目标。未指定时，以证书首个 DNS/IP SAN 作为验证对象；通配符 SAN 展开为单标签测试名称。这只证明证书链有效，不代表匹配某个外部部署域名。无 DNS/IP SAN 的证书拒绝处理。新验证器使用 WebPKI 默认策略，比旧命令的扩展检查更严格。
 
-工具提供独立 API/CLI，并已接入 DeployService.apply_deploy 的平台分发之前。独立工具不检查私钥；部署入口会额外检查本地及已加载私钥匹配。均不检查吊销状态，也不能解决云平台不支持特定算法或信任根的问题。非 Let's Encrypt 链、未知签发 CA、多叶证书、含私钥或其他文本的输入会明确报错。
+工具提供独立 API/CLI，并已接入 DeployService.apply_deploy 的平台分发之前。独立工具不检查私钥；部署入口会额外检查本地及已加载私钥匹配。均不检查吊销状态，也不能解决云平台不支持特定算法或信任根的问题。非支持机构、无法建立可信路径、多叶证书、含私钥或其他文本的输入会明确报错。
+
+### 新中间 CA 的自动兼容
+
+若叶证书的签发组织为已支持的 Let's Encrypt 或 ZeroSSL，但中间 CA 名称尚未收录，优先使用输入完整链中与叶证书签名匹配的中间 CA；缺失时只请求证书 AIA 的 CA Issuers 字段中对应机构官方端点（`*.i.lencr.org/` 或 `crt.sectigo.com/*.crt`）。禁止任意地址、非标准端口、重定向，仅接受单个不超过 64 KiB 的 PEM/DER CA，最多尝试三个允许的 AIA 地址。AIA 可为 HTTP，因为下载结果不受信任，必须验证实际签名及完整 WebPKI 链。
+
+动态兼容只支持一个新签发中间 CA，必须由同一家族已有的固定指纹上级路径签发，并完成域名、有效期和用途验证。不会信任输入自签根、系统任意根或动态修改 CA 目录。已收录的 CA 仍严格按固定指纹选链，不降级为动态模式。部署成功后沿用原有完整链文件写回机制，后续可直接复用。新上级根/新链层级仍需人工核对。
 
 测试（测试中生成临时 CA，实际调用 cryptography 服务端验证器，不需要网络）：
 
@@ -71,13 +78,13 @@ python -m pytest tests/test_certificate_chain.py -q
 python -m pytest -q tests/test_zerossl_chain.py
 ```
 
-其中 `integration` 用例才会访问 Sectigo 官方 HTTPS CA 下载地址；默认 portable 测试不会访问公网。ZeroSSL 官方文档明确说明 ECC DV SSL CA 2 经 E46，并可通过 USERTrust ECC 根建立兼容链。
+其中 `integration` 用例才会访问 Sectigo 官方 CA 下载地址；默认 portable 测试不会访问公网。真实 CA 3 集成测试检查下载指纹及 E46、USERTrust ECC 上级签名；动态兼容测试采用本地签发的模拟证书，不请求外网。
 ## 官方 CA 自动核对
 
-默认在定时采集结束后，每 720 小时（30 天）核对目录中受监控的 Let’s Encrypt / ZeroSSL 官方证书：检查固定官方 HTTPS 地址、SHA-256 指纹、CA 身份、有效期与上下级签名。首次随第一轮定时采集检查；检查在线程池执行，不阻塞界面，失败不阻断后续采集和部署。
+每次进程启动立即在后台强制核对目录中受监控的 Let's Encrypt / ZeroSSL 官方证书（即使上次检查不足 30 天）；运行期间默认每 720 小时（30 天）在定时采集后核对。检查固定官方地址、SHA-256 指纹、CA 身份、有效期及上下级签名。启动核对与首次采集并行，在线程池执行，不阻塞界面和首次采集，失败不阻断后续部署。配置热更新而非进程重启时不额外强制下载。
 
 配置 `ca_catalog_check.enabled` 可关闭检查，`interval_hours` 控制周期（默认 720；已有显式配置继续生效），`warn_days` 默认在到期前 90 天提示，`timeout_seconds` 为每次下载的网络超时（默认 20 秒）。结果和通知状态保存到 `data/ca_catalog_check.json`，Docker 应持久化 `/app/data`。同一问题只通知一次，恢复后通知一次，发送失败下一轮调度重试。
 
 Let's Encrypt 目录按官方 2026-11-11 状态标记 active、backup 和 retired；未标记的条目（含 ZeroSSL）仍参与定期检查。退役 E5–E9、R10–R14 不再定期下载、检查签名关系或报告到期，但保留原路径及固定指纹，实际补链仍执行原有完整验证，不接受过期链。目录或告警阈值变化后，在下一次调度立即重新核对，避免继续使用旧报告。
 
-网络错误表示核对失败，不代表证书失效。本功能只检查 JSON 中已有条目，不自动发现新增 CA，也不自动改写官方指纹或信任目录；官方轮换时仍需人工审核更新。检查下载不会触发业务证书的补链、备份或部署。
+网络错误表示核对失败，不代表证书失效。目录核对只检查 JSON 中已有条目，不自动发现新增 CA，也不自动改写官方指纹或信任目录；新签发中间 CA 在实际补链时按上述限制动态验证，若需纳入定期监控仍须人工审核更新目录。检查下载不会触发业务证书的补链、备份或部署。
