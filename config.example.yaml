@@ -284,7 +284,8 @@ log_level: info                 # 全局日志级别：debug / info / warning / 
 # 定期核对在用及备用 CA 的官方证书，不自动改写本地信任目录
 ca_catalog_check:
   enabled: true
-  interval_hours: 720  # 每 30 天一次
+  interval_hours: 720  # 每次进程启动检查，运行期间每 30 天一次
+  discovery_enabled: true  # 发现新 CA 并验证缓存，不自动信任新根
   warn_days: 90
   timeout_seconds: 20
 

@@ -41,7 +41,7 @@ async def _startup():
 
     hydrate_state_from_snapshot()
     conf = get_config()
-    start_scheduler(conf.check_interval_minutes)
+    start_scheduler(conf.check_interval_minutes, check_ca_on_startup=True)
 
 
 @guiapp.on_shutdown

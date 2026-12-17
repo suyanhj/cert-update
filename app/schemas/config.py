@@ -434,6 +434,7 @@ class CACatalogCheckConfig(BaseModel):
 
     enabled: bool = True
     interval_hours: int = Field(720, ge=1)
+    discovery_enabled: bool = True
     warn_days: int = Field(90, ge=0)
     timeout_seconds: float = Field(20, gt=0, le=120)
 

@@ -11,6 +11,14 @@ from app.schemas.config import CACatalogCheckConfig
 from test_certificate_chain import hierarchy
 
 
+
+@pytest.fixture(autouse=True)
+def isolate_discovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(module.chain, "CA_CACHE_DIR", tmp_path / "ca-cache")
+    monkeypatch.setattr(module.ca_discovery, "fetch_le_directory", lambda *args: {})
+    monkeypatch.setattr(module.ca_discovery, "audit_discovery", lambda *args: {})
+
+
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
@@ -92,6 +100,7 @@ async def test_disabled_does_not_access_state(monkeypatch):
     monkeypatch.setattr(module, "load_raw_config", lambda: {"ca_catalog_check": {"enabled": False}})
     monkeypatch.setattr(module, "CACatalogCheckStore", lambda: pytest.fail("不应读取状态"))
     await module.check_ca_catalog_if_due()
+    await module.check_ca_catalog_if_due(force=True)
 
 
 def test_wrong_parent_signature(hierarchy, monkeypatch):
@@ -159,3 +168,67 @@ async def test_catalog_change_refreshes_recent_report(tmp_path, monkeypatch, hie
     assert refreshed["catalog_revision"] != revision
     assert "E5" not in refreshed["report"]["certificates"]
     assert notify.await_count == 1
+
+
+@pytest.mark.anyio
+async def test_startup_force_rechecks_even_recent_and_deduplicates_alert(tmp_path, monkeypatch):
+    path = str(tmp_path / "state.json")
+    store_class = module.CACatalogCheckStore
+    monkeypatch.setattr(module, "CACatalogCheckStore", lambda: store_class(path))
+    monkeypatch.setattr(module, "load_raw_config", lambda: {})
+    notify = AsyncMock()
+    monkeypatch.setattr(module, "DingDingNotifier", lambda: type("Notifier", (), {"notify": notify})())
+    calls = []
+    def audit(options, now):
+        calls.append(now)
+        return {"checked_at": now.isoformat(), "issues": ["CA: 核对失败"]}
+    monkeypatch.setattr(module, "audit_catalog", audit)
+    await module.check_ca_catalog_if_due(force=True)
+    await module.check_ca_catalog_if_due()
+    await module.check_ca_catalog_if_due(force=True)
+    await module.check_ca_catalog_if_due()
+    assert len(calls) == 2
+    assert notify.await_count == 1
+
+
+@pytest.mark.anyio
+async def test_scheduler_startup_checks_concurrently_and_does_not_repeat(monkeypatch):
+    from app.services import scheduler
+
+    events = []
+    checked = asyncio.Event()
+    monkeypatch.setattr(scheduler, "_stop_event", asyncio.Event())
+    async def collect():
+        events.append("collect")
+        # 启动核对无需等待 collect_all 结束。
+        await asyncio.wait_for(checked.wait(), 1)
+    async def check(*, force=False):
+        events.append(("check", force))
+        checked.set()
+    async def cleanup():
+        events.append("cleanup")
+        scheduler._stop_event.set()
+    monkeypatch.setattr(scheduler, "collect_all", collect)
+    monkeypatch.setattr(scheduler, "check_ca_catalog_if_due", check)
+    monkeypatch.setattr(scheduler, "cleanup_if_due", cleanup)
+    scheduler.start_scheduler(check_ca_on_startup=True)
+    await asyncio.wait_for(scheduler._scheduler_task, 2)
+    await scheduler.stop_scheduler()
+    assert events == ["collect", ("check", True), "cleanup"]
+
+
+@pytest.mark.anyio
+async def test_startup_check_even_if_collection_delayed(monkeypatch):
+    from app.services import scheduler
+
+    checked = asyncio.Event()
+    monkeypatch.setattr(scheduler, "_stop_event", asyncio.Event())
+    async def check(*, force=False):
+        assert force
+        checked.set()
+    monkeypatch.setattr(scheduler, "check_ca_catalog_if_due", check)
+    monkeypatch.setattr(scheduler, "collect_all", AsyncMock(side_effect=AssertionError("采集应延后")))
+    scheduler.start_scheduler(run_immediately=False, check_ca_on_startup=True)
+    await asyncio.wait_for(checked.wait(), 2)
+    await scheduler.stop_scheduler()
+    scheduler.collect_all.assert_not_awaited()

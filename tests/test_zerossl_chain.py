@@ -51,12 +51,14 @@ def test_zerossl_catalog_is_complete_and_explicit():
         "ZeroSSL ECC Domain Secure Site CA",
         "ZeroSSL RSA DV SSL CA 2",
         "ZeroSSL ECC DV SSL CA 2",
+        "ZeroSSL ECC DV SSL CA 3",
     }
     expected_catalog_names = {
         "ZeroSSL RSA DV SSL CA 2",
         "ZeroSSL ECC DV SSL CA 2",
         "ZeroSSL RSA Domain Secure Site CA",
         "ZeroSSL ECC Domain Secure Site CA",
+        "ZeroSSL ECC DV SSL CA 3",
         "USERTrust RSA Certification Authority",
         "USERTrust ECC Certification Authority",
         "Sectigo Public Server Authentication Root R46",
@@ -66,9 +68,13 @@ def test_zerossl_catalog_is_complete_and_explicit():
     for name in expected_catalog_names:
         entry = module.CA_CATALOG[name]
         assert entry["format"] == "der"
-        assert entry["url"].startswith(
-            "https://secure.sectigo.com/products/download/cacert/"
-        )
+        if name == "ZeroSSL ECC DV SSL CA 3":
+            assert entry["url"] == "http://crt.sectigo.com/ZeroSSLECCDVSSLCA3.crt"
+            assert entry["sha256"] == "3052f396441cfb0f3892b33021760bc9c821ba1f90d36309179369cdc1d04c75"
+        else:
+            assert entry["url"].startswith(
+                "https://secure.sectigo.com/products/download/cacert/"
+            )
         assert len(entry["sha256"]) == 64
 
 
@@ -95,6 +101,14 @@ def test_zerossl_catalog_is_complete_and_explicit():
             "ZeroSSL ECC DV SSL CA 2",
             (
                 "ZeroSSL ECC DV SSL CA 2",
+                "Sectigo Public Server Authentication Root E46",
+                "USERTrust ECC Certification Authority",
+            ),
+        ),
+        (
+            "ZeroSSL ECC DV SSL CA 3",
+            (
+                "ZeroSSL ECC DV SSL CA 3",
                 "Sectigo Public Server Authentication Root E46",
                 "USERTrust ECC Certification Authority",
             ),
@@ -151,3 +165,14 @@ def test_zerossl_completed_chain_is_idempotent(fixed_verification_time):
     assert second.unused_certificates == 0
     assert second.fullchain_pem == first.fullchain_pem
     assert "cryptography: OK" in second.verify_output
+
+@pytest.mark.integration
+def test_live_zerossl_ca3_catalog_and_parent_signatures():
+    """直接下载真实 CA 3，验证固定指纹和完整上级签名关系。"""
+    path = module.ZERO_SSL_PATHS["ZeroSSL ECC DV SSL CA 3"]
+    with module.httpx.Client(timeout=30, follow_redirects=False) as client:
+        certificates = [module._download_ca(client, name, 30) for name in path]
+    assert _names(certificates) == list(path)
+    for child, parent in zip(certificates, certificates[1:]):
+        child.verify_directly_issued_by(parent)
+    certificates[-1].verify_directly_issued_by(certificates[-1])

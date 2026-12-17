@@ -8,14 +8,14 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from cryptography.x509.oid import AuthorityInformationAccessOID, ExtendedKeyUsageOID, NameOID
 
 from app.utils import certificate_chain as module
 
 HTTP_CLIENT = httpx.Client
 
 def issue(name, key, issuer_name, issuer_key, *, ca=True, expired=False,
-          sans=None, eku=ExtendedKeyUsageOID.SERVER_AUTH):
+          sans=None, eku=ExtendedKeyUsageOID.SERVER_AUTH, aia_urls=()):
     now = datetime.now(timezone.utc)
     builder = (x509.CertificateBuilder().subject_name(name).issuer_name(issuer_name)
                .public_key(key.public_key()).serial_number(x509.random_serial_number())
@@ -31,6 +31,11 @@ def issue(name, key, issuer_name, issuer_key, *, ca=True, expired=False,
         builder = builder.add_extension(x509.SubjectAlternativeName(
             [x509.DNSName("example.com")] if sans is None else sans), False)
         builder = builder.add_extension(x509.ExtendedKeyUsage([eku]), False)
+    if aia_urls:
+        builder = builder.add_extension(x509.AuthorityInformationAccess([
+            x509.AccessDescription(AuthorityInformationAccessOID.CA_ISSUERS,
+                                   x509.UniformResourceIdentifier(url)) for url in aia_urls
+        ]), critical=False)
     return builder.sign(issuer_key, hashes.SHA256())
 
 

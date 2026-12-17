@@ -38,5 +38,11 @@
     "url": "https://secure.sectigo.com/products/download/cacert/SectigoPublicServerAuthenticationRootE46_USERTrust.crt",
     "sha256": "ea6b89ed6907a209ff9188676fb164e7aced894b8996dfbe5ce5bbcc22de4ddd",
     "format": "der"
+  },
+  "ZeroSSL ECC DV SSL CA 3": {
+    "url": "http://crt.sectigo.com/ZeroSSLECCDVSSLCA3.crt",
+    "sha256": "3052f396441cfb0f3892b33021760bc9c821ba1f90d36309179369cdc1d04c75",
+    "format": "der",
+    "status": "active"
   }
 }
