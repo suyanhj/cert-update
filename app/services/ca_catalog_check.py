@@ -144,8 +144,10 @@ async def check_ca_catalog_if_due(*, force: bool = False):
         previous = store.state.get("notified_signature", "[]")
         if signature == previous:
             return
-        title = "官方 CA 目录核对异常" if report["issues"] else "官方 CA 目录核对恢复正常"
-        body = "\n".join(report["issues"]) or "受监控 CA 的官方指纹、有效期和链签名检查通过。"
-        await DingDingNotifier().notify(title, body)
+        if report["issues"]:
+            await DingDingNotifier().notify("官方 CA 目录核对异常", "\n".join(report["issues"]))
+        else:
+            # 恢复仅记录日志，同时清除去重状态，确保同一异常再次出现时仍告警。
+            LOGGER.info("官方 CA 目录核对恢复正常：受监控 CA 的官方指纹、有效期和链签名检查通过。")
         store.state["notified_signature"] = signature
         store.save()
