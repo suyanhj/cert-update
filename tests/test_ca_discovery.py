@@ -83,6 +83,19 @@ def test_ccadb_year_filters_by_cert_and_fingerprint(rotation):
             list(discovery.fetch_ccadb_year(client, 2026, 1))
 
 
+def test_ccadb_unsupported_record_does_not_hide_later_ca(rotation):
+    r = rotation
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["SHA-256 Fingerprint", "X.509 Certificate (PEM)"])
+    writer.writerow(["0" * 64, "-----BEGIN CERTIFICATE-----\nbad\n-----END CERTIFICATE-----"])
+    writer.writerow([chain._fingerprint(r.candidate), chain._pem(r.candidate)])
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, text=output.getvalue())
+    )) as client:
+        assert list(discovery.fetch_ccadb_year(client, 2026, 1)) == [r.candidate]
+
+
 def test_new_intermediate_cached_and_used_without_network(rotation, monkeypatch):
     r = rotation
     issues, discovered = [], {}

@@ -98,21 +98,33 @@ def fetch_ccadb_year(client, year, timeout):
     required = {"SHA-256 Fingerprint", "X.509 Certificate (PEM)"}
     if not required <= set(reader.fieldnames or []):
         raise ValueError("CCADB PEM 报告列无法识别")
+    parsed = skipped = 0
     for row in reader:
         pem = row.get("X.509 Certificate (PEM)") or ""
         if not pem.strip():
             continue
         fingerprint = (row.get("SHA-256 Fingerprint") or "").replace(":", "").strip().lower()
         # 报告包含全部机构，按证书实际身份筛选，而非信任 CSV 名称。
-        certificates = chain._parse_pem(pem)
-        if len(certificates) != 1:
-            raise ValueError("CCADB PEM 报告包含非单证书记录")
+        # 全量公共报告可能包含无法由当前 cryptography 解析的其他机构
+        # 试验性算法证书。跳过该记录（绝不缓存），不要阻断后续 ZeroSSL 记录。
+        try:
+            certificates = chain._parse_pem(pem)
+            if len(certificates) != 1:
+                raise ValueError("非单证书记录")
+        except ValueError:
+            skipped += 1
+            continue
+        parsed += 1
         cert = certificates[0]
         if not _is_zerossl_related(cert):
             continue
         if chain._fingerprint(cert) != fingerprint:
             raise ValueError("CCADB CA 指纹不一致")
         yield cert
+    if skipped:
+        LOGGER.info("CCADB %s 跳过无法解析的未信任记录: %s", year, skipped)
+    if skipped and not parsed:
+        raise ValueError("CCADB PEM 报告没有可解析的证书")
 
 
 def _organization(cert):
@@ -220,6 +232,6 @@ def audit_discovery(client, directory, pinned, now, timeout, issues):
         try:
             for cert in fetch_ccadb_year(client, year, timeout):
                 _check_candidate(cert, "published", "CCADB", pinned, now, discovered, issues)
-        except (ValueError, httpx.HTTPError, OSError) as exc:
+        except (ValueError, httpx.HTTPError, OSError, csv.Error) as exc:
             issues.append(f"CCADB {year} 发现失败: {exc}")
     return discovered
