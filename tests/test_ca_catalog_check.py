@@ -1,7 +1,7 @@
 """官方目录核对、持久化周期和通知重试测试，不请求外部网络。"""
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 import asyncio
 
 import pytest
@@ -88,11 +88,22 @@ async def test_persisted_cadence_dedup_retry_and_recovery(tmp_path, monkeypatch)
     assert len(calls) == 2
     assert notify.await_count == 2
     issues.clear()
+    log_info = Mock()
+    monkeypatch.setattr(module.LOGGER, "info", log_info)
+    expire()
+    await module.check_ca_catalog_if_due()
+    await module.check_ca_catalog_if_due()
+    assert notify.await_count == 2
+    assert store_class(path).state["notified_signature"] == "[]"
+    log_info.assert_called_once()
+    assert "恢复正常" in log_info.call_args.args[0]
+    # 恢复后相同异常再次出现仍需告警。
+    issues.append("YE1: 核对失败")
     expire()
     await module.check_ca_catalog_if_due()
     await module.check_ca_catalog_if_due()
     assert notify.await_count == 3
-    assert "恢复正常" in notify.call_args.args[0]
+    assert notify.call_args.args[0] == "官方 CA 目录核对异常"
 
 
 @pytest.mark.anyio
@@ -160,14 +171,15 @@ async def test_catalog_change_refreshes_recent_report(tmp_path, monkeypatch, hie
     store.save()
     await module.check_ca_catalog_if_due()
     assert store_class(path).state["report"]["issues"] == []
-    assert "恢复正常" in notify.call_args.args[0]
+    notify.assert_not_awaited()
+    assert store_class(path).state["notified_signature"] == "[]"
     revision = store_class(path).state["catalog_revision"]
     module.chain.CA_CATALOG["E5"]["status"] = "retired"
     await module.check_ca_catalog_if_due()
     refreshed = store_class(path).state
     assert refreshed["catalog_revision"] != revision
     assert "E5" not in refreshed["report"]["certificates"]
-    assert notify.await_count == 1
+    notify.assert_not_awaited()
 
 
 @pytest.mark.anyio

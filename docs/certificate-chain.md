@@ -83,7 +83,7 @@ python -m pytest -q tests/test_zerossl_chain.py
 
 每次进程启动立即在后台强制核对目录中受监控的 Let's Encrypt / ZeroSSL 官方证书（即使上次检查不足 30 天）；运行期间默认每 720 小时（30 天）在定时采集后核对。检查固定官方地址、SHA-256 指纹、CA 身份、有效期、上下级签名、本项目 CA 缓存指纹与主动发现。启动核对与首次采集并行，在线程池执行，不阻塞界面和首次采集，失败不阻断后续部署。配置热更新而非进程重启时不额外强制下载。
 
-配置 `ca_catalog_check.enabled` 可关闭检查，`discovery_enabled`（默认 true）可单独关闭主动发现，`interval_hours` 控制周期（默认 720；已有显式配置继续生效），`warn_days` 默认在到期前 90 天提示，`timeout_seconds` 为每次下载的网络超时（默认 20 秒）。结果和通知状态保存到 `data/ca_catalog_check.json`，Docker 应持久化 `/app/data`。同一问题只通知一次，恢复后通知一次，发送失败下一轮调度重试。
+配置 `ca_catalog_check.enabled` 可关闭检查，`discovery_enabled`（默认 true）可单独关闭主动发现，`interval_hours` 控制周期（默认 720；已有显式配置继续生效），`warn_days` 默认在到期前 90 天提示，`timeout_seconds` 为每次下载的网络超时（默认 20 秒）。结果和通知状态保存到 `data/ca_catalog_check.json`，Docker 应持久化 `/app/data`。同一问题只通知一次，恢复正常仅记录 INFO 日志并清除告警去重状态（同一问题再次出现仍会告警），发送失败下一轮调度重试。
 
 Let's Encrypt 目录内置状态作为离线回退。主动发现时读取官方页面的 active、backup、retired、expired 标记，仅以对应的官方证书链接更新本轮核对状态，不修改内置 JSON。退役或过期条目不再定期下载、检查签名或报告到期，但保留原固定指纹和历史链，实际部署仍执行有效期校验。目录、发现开关或告警阈值变化后，下一轮立即核对。
 
